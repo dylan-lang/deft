@@ -117,13 +117,21 @@ define function load-workspace
                       $workspace-file-name, $dylan-package-file-name);
   let ws-dir = locator-directory(ws-file | dp-file);
   let active-packages = find-active-packages(ws-dir);
+  // The "multi-package" terminology isn't great. What it really means is "are the
+  // projects in a subdirectory of the workspace root directory". That matters here...
+  let multi?
+    = (active-packages.size > 1
+         | (ws-file
+              & dp-file
+              & (ws-file.locator-directory ~= dp-file.locator-directory)
+              // lsp-dylan may open files under _packages due to xrefs in dependencies
+              // and call load-workspace with their directory.  We don't want to treat
+              // those packages as "active" so exclude them here.
+              & ~member?(pm/$package-directory-name, dp-file.locator-path, test: \=)));
   let ws = make(<workspace>,
                 directory: ws-dir,
                 active-packages: active-packages,
-                multi-package?: (active-packages.size > 1
-                                   | (ws-file
-                                        & dp-file
-                                        & (ws-file.locator-directory ~= dp-file.locator-directory))));
+                multi-package?: multi?);
   ws-file & load-workspace-config(ws, ws-file);
   ws
 end function;
