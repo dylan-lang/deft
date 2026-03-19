@@ -140,8 +140,16 @@ define function find-default-library
     (ws :: <workspace>) => (name :: false-or(<string>))
   block (return)
     let fallback = #f;
-    for (lids keyed-by package in ws.lids-by-release)
-      for (lid in lids)
+    // Sort for consistent behavior, here and below.
+    let keys = sort!(key-sequence(ws.lids-by-release),
+                     test: method (p1, p2)
+                             p1.pm/package-name < p2.pm/package-name
+                           end);
+    for (package in keys)
+      let lids = ws.lids-by-release[package];
+      for (lid in sort!(lids, test: method (l1, l2)
+                                      l1.library-name < l2.library-name
+                                    end))
         let name = lid.library-name;
         fallback := fallback | name;
         if (ends-with?(name, "-test-suite-app")
