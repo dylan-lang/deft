@@ -48,7 +48,7 @@ define class <workspace> (<object>)
   // with platform-specific definitions may have multiple lids.)
   constant slot %lids-by-library :: <istring-table> = make(<istring-table>);
 
-  // A map from full absolute pathname of a LID file to the associated <lid>.
+  // A map from full absolute pathname string of a LID file to the associated <lid>.
   constant slot %lids-by-pathname :: <table>
     = make(if (os/$os-name == #"win32") <istring-table> else <string-table> end);
 
@@ -188,9 +188,14 @@ define function scan-workspace-file
       // available in the catalog for now. Ultimately we should have an escape hatch
       // like the ability to use a local package catalog IN ADDITION to the main
       // catalog. Or just make this configurable?
+      // TODO: Handle Mercurial. Anything else?
       let subdir = subdirectory-locator(dir, name);
       let subdir/git = subdirectory-locator(subdir, ".git");
-      if (name ~= ".git" & ~fs/file-exists?(subdir/git))
+      // TODO: use build-root-directory-name() instead of "_build", once it is exported
+      // from the build-system library.
+      if (name ~= "_build"                  // Dylan build directory
+            & name ~= ".git"                // the main project's .git directory
+            & ~fs/file-exists?(subdir/git)) // a submodule's .git directory
         fs/do-directory(curry(scan-workspace-file, ws, active-package), subdir);
       end;
     #"link" =>
