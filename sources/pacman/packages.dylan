@@ -393,7 +393,9 @@ define method find-release
        package: p,
        version: v,
        dependencies: release.release-dependencies,
-       url: release.release-url)
+       url: release.release-url,
+       license: release.release-license,
+       license-url: release.release-license-url)
 end method;
 
 define function add-release
