@@ -19,3 +19,17 @@ define test test-find-release ()
   assert-equal("2.0.0", find("2.0.0"));
   assert-equal("5.9.9", find("5.8.0"));
 end test;
+
+// A branch version isn't in the catalog. Its release is based on the latest numbered
+// release.
+define test test-find-branch-release ()
+  let package = make-test-package("p",
+                                  versions: #("1.0.0", "2.0.0"),
+                                  dependencies: #("strings@1.0"));
+  let latest = find-release(package, string-to-version("2.0.0"));
+  let release = find-release(package, string-to-version("my-branch"));
+  assert-equal("p@my-branch", release-to-string(release));
+  assert-equal(latest.release-dependencies, release.release-dependencies);
+  assert-equal(latest.release-url, release.release-url);
+  assert-equal(latest.release-license, release.release-license);
+end test;
