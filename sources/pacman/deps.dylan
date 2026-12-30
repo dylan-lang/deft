@@ -94,7 +94,7 @@ define function resolve-release-deps
                     package-name: release.package-name,
                     version: release.release-version);
   let deps = as(<dep-vector>, add!(release.release-dependencies, reldep));
-  resolve-deps(cat, deps, dev-deps, actives, cache: cache)
+  resolve-deps(cat, deps, dev-deps, actives, cache: cache, dependents: list(release))
 end function;
 
 // Resolve a set of dependencies to a set of specific releases, using `cat` as the world
@@ -106,6 +106,10 @@ end function;
 //
 // Signal <dep-error> if dependencies can't be resolved due to circularities,
 // conflicting constraints, or if they are simply missing from the catalog.
+//
+// `dependents` are the releases that `deps` and `dev-deps` came from. They're only used
+// to show the full dependency paths in error messages, and default to the active
+// releases.
 //
 // The algorithm used here is based on my understanding of
 // https://research.swtch.com/vgo-principles, which can be very roughly summarized as
@@ -126,14 +130,21 @@ end function;
 // they are combined with other results to keep only the maximum minimum version for each
 // package.
 //
+// Each result is represented as a "path", so that when there's a conflict we can show
+// how each of the conflicting releases came to be needed. A path is a non-empty list of
+// releases in which each release depends on the next one, and the last one is the
+// release that is the actual result.
+//
 // Note: The assumption is that deps are per package, not per library. That is, it's not
 // possible for two independent libraries in one package to depend on different versions
 // of a package. For that case, make two packages.
 define function resolve-deps
     (cat :: <catalog>, deps :: <dep-vector>, dev-deps :: <dep-vector>,
-     actives :: false-or(<istring-table>), #key cache)
+     actives :: false-or(<istring-table>),
+     #key cache, dependents :: false-or(<seq>))
  => (releases :: <seq>)
   let cache = cache | make(<table>);
+  let dependents = dependents | (actives & table-values(actives)) | #();
   local
     // Use `deft --debug --verbose update` to see this trace output.
     method %trace (depth, return-value, fmt, #rest format-args)
@@ -141,10 +152,38 @@ define function resolve-deps
       apply(trace, concat(indent, fmt), format-args);
       return-value
     end,
-    // Resolve the deps for a single release into a set of specific releases
-    // required in order to build it. The recursion terminates when a release
-    // has no deps or if a cached result exists.
-    method resolve-release (rel, seen, depth) => (releases :: <list>)
+    // Find the release that `dep`, one of the original deps or dev-deps, came from.
+    // Returns a list of zero or one releases, to use as the start of a path.
+    method dependent-path (dep) => (path :: <list>)
+      let dependent
+        = find-element(dependents,
+                       method (rel)
+                         member?(dep, rel.release-dependencies, test: \=)
+                           | member?(dep, rel.release-dev-dependencies, test: \=)
+                       end);
+      if (dependent) list(dependent) else #() end
+    end,
+    // Update `maxima`, which maps package names to paths, if `path` leads to a newer
+    // release than the existing path for the same package does. `trail` is the path (in
+    // reverse) to the release whose deps are being resolved.
+    method add-path! (maxima, path, trail) => ()
+      let release = path.last;
+      let pkg-name = release.package-name;
+      let current-path = element(maxima, pkg-name, default: #f);
+      let current = current-path & current-path.last;
+      let newest = max-release(current, release,
+                               current-path: current-path,
+                               release-path: path,
+                               trail: trail);
+      if (newest ~== current)
+        maxima[pkg-name] := path;
+      end;
+    end,
+    // Resolve the deps for a single release into paths to the set of specific releases
+    // required in order to build it. The recursion terminates when a release has no deps
+    // or if a cached result exists. The paths don't include `rel` itself, or anything
+    // that led to it, so it's safe to cache them.
+    method resolve-release (rel, seen, trail, depth) => (paths :: <list>)
       %trace(depth, #f, "resolve-release(rel: %=, seen: %=)", rel, seen);
       let memo = element(cache, rel, default: #f); // use memoized result
       if (memo)
@@ -157,17 +196,23 @@ define function resolve-deps
         // TODO: shouldn't need as(<list>) here
         let resolved = %resolve-deps(as(<list>, rel.release-dependencies),
                                      pair(pname, seen),
+                                     pair(rel, trail),
                                      depth + 1);
         cache[rel] := resolved;
         %trace(depth, resolved, "caching %s => %s", rel, resolved);
       end
     end method,
-    // Iterate over a single release's deps resolving them to lists of specific minimum
+    // Iterate over a single release's deps resolving them to paths to specific minimum
     // releases, then combine those releases into one list by taking the maximum minimum
     // release version needed for each package.  When looking up deps, always prefer the
     // active packages, so that it isn't necessary for active packages to exist in the
     // catalog.
-    method %resolve-deps (deps, seen, depth) => (releases :: <list>)
+    //
+    // `seen` (package names) and `trail` (releases) both say how we got here, most recent
+    // first. They're separate because `trail` starts with one of the `dependents`, which
+    // must not be part of the check for circular dependencies: it's fine for an active
+    // package's dev dependencies to depend on the active package.
+    method %resolve-deps (deps, seen, trail, depth) => (paths :: <list>)
       %trace(depth, #f, "%%resolve-deps(deps: %s, seen: %=)", as(<list>, deps), seen);
       let maxima = make(<istring-table>);
       for (dep in deps)
@@ -180,36 +225,31 @@ define function resolve-deps
                         | dep-error("no release found matching dependency %=",
                                     dep-to-string(dep))
                     end;
-        for (release in pair(rel, resolve-release(rel, seen, depth + 1)))
-          let pkg-name = release.package-name;
-          if (~(actives & element(actives, pkg-name, default: #f)))
-            let current-max = element(maxima, pkg-name, default: #f);
-            maxima[pkg-name] := max-release(current-max, release, seen: pair(pkg-name, seen));
+        // Only the original deps have no trail yet.
+        let start = if (empty?(trail)) dependent-path(dep) else #() end;
+        let sub-paths = resolve-release(rel, seen, concat(start, trail), depth + 1);
+        for (sub-path in pair(#(), sub-paths))
+          let path = pair(rel, sub-path);
+          if (~(actives & element(actives, path.last.package-name, default: #f)))
+            add-path!(maxima, concat(start, path), trail);
           end;
         end;
       end;
-      let releases = as(<list>, table-values(maxima));
-      %trace(depth, releases, "<= %s", releases);
+      let paths = as(<list>, table-values(maxima));
+      %trace(depth, paths, "<= %s", map(last, paths));
     end method;
   block ()
-    let releases = %resolve-deps(deps, #(), 0);
+    let paths = %resolve-deps(deps, #(), #(), 0);
+    let releases = map(last, paths);
     if (~empty?(dev-deps))
-      // TODO: this doesn't need to be a separate call to %resolve-deps unless we want to
-      // give a more contextualized error message, which isn't currently done.
-      let dev-releases = %resolve-deps(dev-deps, #(), 0);
-      // Some refactoring may be needed, to make %resolve-deps return a list of deps
-      // instead of releases, but this'll do for now.
-      let all-deps = as(<dep-vector>,
-                        map(method (r)
-                              make(<dep>,
-                                   package-name: r.package-name,
-                                   version: r.release-version)
-                            end,
-                            concat(releases, dev-releases)));
-      // Re-resolve the combined list to ensure maximin'd versions of shared packages
-      // and no major version conflicts.
-      let combined = %resolve-deps(all-deps, #(), 0);
-      releases := reconcile-prod-dev-deps(combined, releases)
+      let dev-paths = %resolve-deps(dev-deps, #(), #(), 0);
+      // Combine the two to ensure maximin'd versions of shared packages and no major
+      // version conflicts.
+      let maxima = make(<istring-table>);
+      for (path in concat(paths, dev-paths))
+        add-path!(maxima, path, #());
+      end;
+      releases := reconcile-prod-dev-deps(map(last, table-values(maxima)), releases);
     end;
     releases
   exception (ex :: <package-missing-error>)
@@ -248,26 +288,35 @@ end function;
 // Find the newest of two releases. They could have semantic versions or branch versions,
 // which aren't really comparable. We prefer the branch version arbitrarily. Differing
 // branch versions or differing major version number for semantic versions causes a
-// `<dep-conflict>` error. `seen` is for better error messages only, and should be a
-// sequence of package names seen so far during dependency resolution.
+// `<dep-conflict>` error. The keyword arguments are for better error messages only.
+// `current-path` and `release-path` are lists of releases showing how `current` and
+// `release` came to be needed. (See `resolve-deps`.) `trail` is the part that the two
+// paths have in common, in reverse order.
 define method max-release
-    (current == #f, release :: <release>, #key seen = #[]) => (r :: <release>)
+    (current == #f, release :: <release>, #key #all-keys) => (r :: <release>)
   release
 end method;
 
 define method max-release
-    (current :: <release>, release :: <release>, #key seen = #[]) => (r :: <release>)
+    (current :: <release>, release :: <release>,
+     #key current-path :: <list> = list(current),
+          release-path :: <list> = list(release),
+          trail :: <list> = #())
+ => (r :: <release>)
+  local
+    method conflict (description)
+      dep-error(make(<dep-conflict>,
+                     format-string: "dependencies on %s of the same package:\n  %s\n  %s",
+                     format-arguments: list(description,
+                                            path-to-string(trail, current-path),
+                                            path-to-string(trail, release-path))));
+    end;
   let relver = release.release-version;
   let curver = current.release-version;
   if (instance?(relver, <branch-version>))
     if (instance?(curver, <branch-version>))
       if (relver ~= curver)
-        dep-error(make(<dep-conflict>,
-                       format-string: "dependencies on two different branches of"
-                         " the same package: %= and %= (path: %s)",
-                       format-arguments: list(release-to-string(current),
-                                              release-to-string(release),
-                                              join(reverse(seen), " => "))));
+        conflict("two different branches");
       end;
       current
     else
@@ -278,17 +327,16 @@ define method max-release
       current                 // prefer branch version
     else
       // Both releases are SemVer.
-      let release-major = release.release-version.version-major;
-      let current-major = current.release-version.version-major;
-      if (release-major ~= current-major)
-        dep-error(make(<dep-conflict>,
-                       format-string: "dependencies on conflicting major versions"
-                         " of the same package: %= and %= (path: %s)",
-                       format-arguments: list(release-to-string(current),
-                                              release-to-string(release),
-                                              join(reverse(seen), " => "))));
+      if (relver.version-major ~= curver.version-major)
+        conflict("conflicting major versions");
       end;
       max(current, release)
     end
   end
 end method;
+
+// Make a string like "a@1.0.0 -> b@2.0.0 -> c@3.0.0".
+define function path-to-string
+    (trail :: <list>, path :: <list>) => (s :: <string>)
+  join(map(release-to-string, concat(reverse(trail), path)), " -> ")
+end function;
