@@ -43,6 +43,20 @@ define test test-max-release ()
   assert-equal(p124, max-release(p123, p124)); // patch different
   assert-equal(p133, max-release(p123, p133)); // minor different
   assert-signals(<dep-conflict>, max-release(p123, p223)); // different major incompatible
+
+  local
+    method make-branch-release (branch)
+      make(<release>,
+           package: pkg,
+           version: string-to-version(branch),
+           url: "https://github.com/dylan-lang/p",
+           license: "MIT")
+    end;
+  let b1 = make-branch-release("branch1");
+  let b2 = make-branch-release("branch2");
+  assert-equal(b1, max-release(b1, p123)); // branch preferred over semver
+  assert-equal(b1, max-release(p123, b1));
+  assert-signals(<dep-conflict>, max-release(b1, b2)); // different branches incompatible
 end test;
 
 define test test-circular-dependency ()
@@ -169,6 +183,89 @@ define test test-dependency-conflict ()
                                      #("C@1.0", #("strings@1.2")),
                                      #("A@1.0", #("B@1.0", "C@1.0"))));
   // A depends on B and C which want different branches of "strings".
+end test;
+
+// Return the message of the <dep-conflict> signaled by `fn`.
+define function conflict-message (fn :: <function>) => (message :: <string>)
+  block ()
+    fn();
+    "no conflict"
+  exception (ex :: <dep-conflict>)
+    condition-to-string(ex)
+  end
+end function;
+
+// Check that conflict errors show how each of the two releases came to be needed.
+define test test-dependency-conflict-paths ()
+  let header = "dependencies on conflicting major versions of the same package:";
+
+  // Only A has a conflict, so the order in which the releases are validated doesn't
+  // matter.
+  assert-equal(concat(header,
+                      "\n  A@1.0.0 -> B@1.0.0 -> strings@1.0.0",
+                      "\n  A@1.0.0 -> C@1.0.0 -> D@1.0.0 -> strings@2.0.0"),
+               conflict-message(method ()
+                                  make-test-catalog(#("strings@1.0"),
+                                                    #("strings@2.0"),
+                                                    #("B@1.0", #("strings@1.0")),
+                                                    #("C@1.0", #("D@1.0")),
+                                                    #("D@1.0", #("strings@2.0")),
+                                                    #("A@1.0", #("B@1.0", "C@1.0")))
+                                end));
+
+  // Resolve deps the way it's done for a workspace, where the active packages aren't in
+  // the catalog.
+  let cat = make-test-catalog(#("strings@1.0"),
+                              #("strings@2.0"),
+                              #("B@1.0", #("strings@1.0")),
+                              #("C@1.0", #("strings@2.0")));
+  local
+    method resolve (#rest specs)
+      let actives = make(<istring-table>);
+      let deps = #();
+      let dev-deps = #();
+      for (spec in specs)
+        let (name, spec-deps, spec-dev-deps) = apply(values, spec);
+        let package = make-test-package(name,
+                                        versions: #("0.1.0"),
+                                        dependencies: spec-deps,
+                                        dev-dependencies: spec-dev-deps);
+        let release = find-release(package, string-to-version("0.1.0"));
+        actives[name] := release;
+        deps := concat(deps, release.release-dependencies);
+        dev-deps := concat(dev-deps, release.release-dev-dependencies);
+      end;
+      resolve-deps(cat, as(<dep-vector>, deps), as(<dep-vector>, dev-deps), actives)
+    end;
+  // A direct dependency conflicts with an indirect one.
+  assert-equal(concat(header,
+                      "\n  app@0.1.0 -> B@1.0.0 -> strings@1.0.0",
+                      "\n  app@0.1.0 -> strings@2.0.0"),
+               conflict-message(curry(resolve,
+                                      #("app", #("B@1.0", "strings@2.0"), #()))));
+  // A main dependency conflicts with a dev dependency.
+  assert-equal(concat(header,
+                      "\n  app@0.1.0 -> B@1.0.0 -> strings@1.0.0",
+                      "\n  app@0.1.0 -> C@1.0.0 -> strings@2.0.0"),
+               conflict-message(curry(resolve, #("app", #("B@1.0"), #("C@1.0")))));
+  // Two active packages have conflicting dependencies.
+  assert-equal(concat(header,
+                      "\n  app1@0.1.0 -> B@1.0.0 -> strings@1.0.0",
+                      "\n  app2@0.1.0 -> strings@2.0.0"),
+               conflict-message(curry(resolve,
+                                      #("app1", #("B@1.0"), #()),
+                                      #("app2", #("strings@2.0"), #()))));
+  // The conflict is entirely below one of the active package's dependencies, which is
+  // itself an active package.
+  assert-equal(concat(header,
+                      "\n  app1@0.1.0 -> app2@0.1.0 -> B@1.0.0 -> strings@1.0.0",
+                      "\n  app1@0.1.0 -> app2@0.1.0 -> C@1.0.0 -> strings@2.0.0"),
+               conflict-message(curry(resolve,
+                                      #("app1", #("app2@0.1"), #()),
+                                      #("app2", #("B@1.0", "C@1.0"), #()))));
+  // An active package's dev dependency depends on the active package. Not circular.
+  assert-equal("no conflict",
+               conflict-message(curry(resolve, #("strings", #(), #("B@1.0")))));
 end test;
 
 define test test-minimal-version-selection ()
